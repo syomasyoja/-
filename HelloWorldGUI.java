@@ -711,6 +711,8 @@ class EcoStudio extends JFrame {
     final JCheckBox repeatLearning = new JCheckBox("世代を自動で繰り返す", true);
     final JSpinner episodeLength = new JSpinner(new SpinnerNumberModel(1500, 100, 10000, 100));
     int generation = 1;
+    final EcoGenerationLog generationLog = new EcoGenerationLog();
+    EcoEvolutionDashboard evolutionDashboard;
     boolean hadHerbivores = true;
     boolean hadPredators = true;
     final javax.swing.Timer timer;
@@ -828,6 +830,15 @@ class EcoStudio extends JFrame {
         JButton brain = button("学習AI");
         brain.addActionListener(e -> new EcoBrainConsole(this).setVisible(true));
         actions.add(brain);
+        JButton evolution = button("世代分析");
+        evolution.addActionListener(e -> {
+            if (evolutionDashboard == null || !evolutionDashboard.isDisplayable()) {
+                evolutionDashboard = new EcoEvolutionDashboard(this);
+            }
+            evolutionDashboard.setVisible(true);
+            evolutionDashboard.toFront();
+        });
+        actions.add(evolution);
         bar.add(actions, BorderLayout.EAST);
         return bar;
     }
@@ -968,6 +979,7 @@ class EcoStudio extends JFrame {
     }
 
     void reset() {
+        finishGeneration();
         saveCheckpoint();
         world.reset(System.nanoTime());
         selected = -1;
@@ -976,6 +988,15 @@ class EcoStudio extends JFrame {
         event("環境をリセットしました");
         chart.repaint();
         refresh();
+    }
+
+    void finishGeneration() {
+        if (generationLog.samples == 0) return;
+        generationLog.finish(generation, world);
+        if (evolutionDashboard != null && evolutionDashboard.isDisplayable()) {
+            evolutionDashboard.onGeneration();
+        }
+        generation++;
     }
 
     Path checkpointPath() {
@@ -1045,10 +1066,11 @@ class EcoStudio extends JFrame {
         world.mutation = mutation.getValue() / 100.0;
         for (int i = 0; i < speed.getValue(); i++) {
             world.step();
+            generationLog.sample(world);
             if (repeatLearning.isSelected()
                     && world.tick >= ((Number) episodeLength.getValue()).intValue()) {
+                finishGeneration();
                 saveCheckpoint();
-                generation++;
                 world.reset(System.nanoTime());
                 selected = -1;
                 hadHerbivores = world.count(false) > 0;
@@ -1136,6 +1158,7 @@ class EcoStudio extends JFrame {
         chooser.setFileFilter(new FileNameExtensionFilter("Eco snapshot", "eco"));
         if (chooser.showOpenDialog(this) != JFileChooser.APPROVE_OPTION) return;
         try {
+            finishGeneration();
             world.load(chooser.getSelectedFile().toPath());
             selected = -1;
             growth.setValue((int) Math.round(world.growth * 100));
@@ -1171,6 +1194,7 @@ class EcoStudio extends JFrame {
     }
 
     void applyScenario() {
+        finishGeneration();
         int choice = scenario.getSelectedIndex();
         int[] growthRates = {38, 85, 12, 48};
         int[] mutationRates = {12, 10, 20, 15};
@@ -3833,6 +3857,570 @@ class EcoBrainConsole extends JFrame {
                 g.drawString(Integer.toString(i + 1), (int) px - 3, y + h + 18);
             }
             g.draw(line);
+        }
+    }
+}
+
+class EcoGenerationLog {
+    static class Entry {
+        final int generation;
+        final int ticks;
+        final double herb;
+        final double pred;
+        final double food;
+        final double herbEnergy;
+        final double predEnergy;
+        final long updates;
+
+        Entry(int generation, int ticks, double herb, double pred, double food,
+                double herbEnergy, double predEnergy, long updates) {
+            this.generation = generation;
+            this.ticks = ticks;
+            this.herb = herb;
+            this.pred = pred;
+            this.food = food;
+            this.herbEnergy = herbEnergy;
+            this.predEnergy = predEnergy;
+            this.updates = updates;
+        }
+    }
+
+    final ArrayDeque<Entry> entries = new ArrayDeque<>();
+    int samples;
+    int ticks;
+    double herb;
+    double pred;
+    double food;
+    double herbEnergy;
+    double predEnergy;
+    long initialUpdates;
+
+    void sample(EcoStudio.World world) {
+        if (world.tick % 10 != 0) return;
+        if (samples == 0) initialUpdates = world.herbBrain.updates + world.predBrain.updates;
+        int h = 0;
+        int p = 0;
+        double he = 0;
+        double pe = 0;
+        for (EcoStudio.Agent a : world.agents) {
+            if (a.predator) {
+                p++;
+                pe += a.energy;
+            } else {
+                h++;
+                he += a.energy;
+            }
+        }
+        samples++;
+        ticks = world.tick;
+        herb += h;
+        pred += p;
+        food += world.foodCount();
+        herbEnergy += h == 0 ? 0 : he / h;
+        predEnergy += p == 0 ? 0 : pe / p;
+    }
+
+    void finish(int generation, EcoStudio.World world) {
+        if (samples == 0) return;
+        long updates = world.herbBrain.updates + world.predBrain.updates - initialUpdates;
+        entries.addLast(new Entry(generation, ticks, herb / samples, pred / samples,
+                food / samples, herbEnergy / samples, predEnergy / samples, Math.max(0, updates)));
+        while (entries.size() > 300) entries.removeFirst();
+        samples = 0;
+        ticks = 0;
+        herb = 0;
+        pred = 0;
+        food = 0;
+        herbEnergy = 0;
+        predEnergy = 0;
+    }
+}
+
+class EcoEvolutionDashboard extends JFrame {
+    final EcoStudio studio;
+    final JTabbedPane tabs = new JTabbedPane();
+    final HistoryPlot history = new HistoryPlot();
+    final JTextArea journal = new JTextArea(12, 50);
+    final JLabel status = EcoStudio.label("世代の記録を表示します");
+    final JLabel championInfo = EcoStudio.label("基準方策なし");
+    final JProgressBar progress = new JProgressBar(0, 100);
+    final JCheckBox automatic = new JCheckBox("自動比較");
+    final JSpinner interval = new JSpinner(new SpinnerNumberModel(3, 1, 50, 1));
+    final JSpinner seeds = new JSpinner(new SpinnerNumberModel(3, 1, 10, 1));
+    final JSpinner duration = new JSpinner(new SpinnerNumberModel(400, 60, 3000, 60));
+    final JTextField seed = new JTextField("9000", 10);
+    final JButton compare = new JButton("現在の方策を比較");
+    final JButton cancel = new JButton("中止");
+    final JButton promote = new JButton("候補を基準に保存");
+    final JButton deploy = new JButton("基準を個体群に適用");
+    final JButton export = new JButton("世代記録をCSV出力");
+    final JComboBox<String> metric = new JComboBox<>(new String[] {
+            "平均個体数", "平均エネルギー", "学習更新回数", "平均餌数"
+    });
+    final javax.swing.Timer repaintTimer;
+    SwingWorker<Comparison, Integer> worker;
+    EcoBrain championHerb;
+    EcoBrain championPred;
+    EcoBrain candidateHerb;
+    EcoBrain candidatePred;
+    Comparison last;
+    double championScore = Double.NaN;
+    int completed;
+    boolean closed;
+
+    EcoEvolutionDashboard(EcoStudio studio) {
+        super("Eco Evolution | 世代分析");
+        this.studio = studio;
+        setDefaultCloseOperation(DISPOSE_ON_CLOSE);
+        setMinimumSize(new Dimension(760, 520));
+        setSize(1040, 700);
+        getContentPane().setBackground(EcoStudio.BACK);
+        setLayout(new BorderLayout(8, 8));
+        add(header(), BorderLayout.NORTH);
+        tabs.addTab("世代の推移", historyPage());
+        tabs.addTab("方策の比較", comparisonPage());
+        tabs.addTab("記録", journalPage());
+        add(tabs, BorderLayout.CENTER);
+        JPanel foot = EcoStudio.panel(new BorderLayout(8, 0));
+        foot.setBorder(BorderFactory.createEmptyBorder(8, 12, 8, 12));
+        foot.add(status, BorderLayout.CENTER);
+        foot.add(progress, BorderLayout.EAST);
+        progress.setPreferredSize(new Dimension(170, 20));
+        progress.setStringPainted(true);
+        add(foot, BorderLayout.SOUTH);
+        cancel.setEnabled(false);
+        promote.setEnabled(false);
+        deploy.setEnabled(false);
+        compare.addActionListener(e -> compareNow());
+        cancel.addActionListener(e -> { if (worker != null) worker.cancel(true); });
+        promote.addActionListener(e -> promoteCandidate());
+        deploy.addActionListener(e -> deployChampion());
+        export.addActionListener(e -> exportHistory());
+        metric.addActionListener(e -> history.repaint());
+        loadChampion();
+        repaintTimer = new javax.swing.Timer(1000, e -> {
+            if (!studio.isDisplayable()) dispose();
+            else history.repaint();
+        });
+        repaintTimer.start();
+        addWindowListener(new WindowAdapter() {
+            public void windowClosed(WindowEvent e) {
+                closed = true;
+                repaintTimer.stop();
+                if (worker != null) worker.cancel(true);
+            }
+        });
+        setLocationRelativeTo(studio);
+    }
+
+    JPanel header() {
+        JPanel p = EcoStudio.panel(new BorderLayout());
+        p.setBorder(BorderFactory.createEmptyBorder(12, 16, 12, 16));
+        JLabel title = EcoStudio.label("ECO EVOLUTION");
+        title.setFont(title.getFont().deriveFont(Font.BOLD, 22f));
+        title.setForeground(EcoStudio.GREEN);
+        p.add(title, BorderLayout.WEST);
+        p.add(EcoStudio.label("世代の記録と方策評価"), BorderLayout.EAST);
+        return p;
+    }
+
+    JPanel historyPage() {
+        JPanel p = EcoStudio.panel(new BorderLayout(8, 8));
+        JPanel tools = EcoStudio.panel(new FlowLayout(FlowLayout.LEFT));
+        tools.add(EcoStudio.label("表示項目"));
+        tools.add(metric);
+        tools.add(export);
+        p.add(tools, BorderLayout.NORTH);
+        p.add(history, BorderLayout.CENTER);
+        return p;
+    }
+
+    JPanel comparisonPage() {
+        JPanel p = EcoStudio.panel(new BorderLayout(8, 8));
+        p.setBorder(BorderFactory.createEmptyBorder(12, 12, 12, 12));
+        JPanel top = EcoStudio.panel(new GridLayout(0, 1, 6, 6));
+        JPanel settings = EcoStudio.panel(new FlowLayout(FlowLayout.LEFT));
+        settings.add(EcoStudio.label("比較シード数"));
+        settings.add(seeds);
+        settings.add(EcoStudio.label("Tick"));
+        settings.add(duration);
+        settings.add(EcoStudio.label("開始シード"));
+        settings.add(seed);
+        top.add(settings);
+        JPanel auto = EcoStudio.panel(new FlowLayout(FlowLayout.LEFT));
+        EcoStudio.styleCheck(automatic, false);
+        auto.add(automatic);
+        auto.add(EcoStudio.label("世代ごとに"));
+        auto.add(interval);
+        auto.add(EcoStudio.label("回ごとに比較"));
+        top.add(auto);
+        JPanel buttons = EcoStudio.panel(new FlowLayout(FlowLayout.LEFT));
+        for (JButton b : List.of(compare, cancel, promote, deploy)) {
+            EcoBrainConsole.style(b);
+            buttons.add(b);
+        }
+        top.add(buttons);
+        top.add(championInfo);
+        p.add(top, BorderLayout.NORTH);
+        JTextArea explanation = new JTextArea(
+                "候補と基準を同じ初期シードで実行します。\n"
+                + "基準がない場合は従来の移動と比較します。\n"
+                + "評価値は草食者と捕食者の平均生存数の合計です。\n"
+                + "自動比較は分析画面を開いている間に実行します。");
+        explanation.setEditable(false);
+        explanation.setBackground(EcoStudio.BACK);
+        explanation.setForeground(EcoStudio.TEXT);
+        explanation.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, 16));
+        explanation.setMargin(new Insets(18, 18, 18, 18));
+        p.add(explanation, BorderLayout.CENTER);
+        return p;
+    }
+
+    JPanel journalPage() {
+        JPanel p = EcoStudio.panel(new BorderLayout());
+        journal.setEditable(false);
+        journal.setBackground(EcoStudio.BACK);
+        journal.setForeground(EcoStudio.TEXT);
+        journal.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 14));
+        journal.setMargin(new Insets(12, 12, 12, 12));
+        p.add(new JScrollPane(journal));
+        return p;
+    }
+
+    void onGeneration() {
+        completed++;
+        history.repaint();
+        if (automatic.isSelected() && completed % ((Number) interval.getValue()).intValue() == 0
+                && worker == null) compareNow();
+    }
+
+    void log(String message) {
+        journal.append(message + "\n");
+        journal.setCaretPosition(journal.getDocument().getLength());
+        status.setText(message);
+    }
+
+    static class Comparison {
+        final EcoBrain herb;
+        final EcoBrain pred;
+        final long firstSeed;
+        final double[] candidate;
+        final double[] reference;
+
+        Comparison(EcoBrain herb, EcoBrain pred, long firstSeed, int count) {
+            this.herb = herb;
+            this.pred = pred;
+            this.firstSeed = firstSeed;
+            candidate = new double[count];
+            reference = new double[count];
+        }
+
+        double average(double[] values) {
+            double sum = 0;
+            for (double value : values) sum += value;
+            return sum / values.length;
+        }
+
+        double difference() {
+            return average(candidate) - average(reference);
+        }
+    }
+
+    void compareNow() {
+        if (worker != null) return;
+        int count;
+        int steps;
+        long first;
+        try {
+            seeds.commitEdit();
+            duration.commitEdit();
+            count = ((Number) seeds.getValue()).intValue();
+            steps = ((Number) duration.getValue()).intValue();
+            first = Long.parseLong(seed.getText().trim());
+            if (first > Long.MAX_VALUE - count) throw new NumberFormatException();
+        } catch (Exception ex) {
+            JOptionPane.showMessageDialog(this, "比較条件の数値を確認してください");
+            return;
+        }
+        EcoBrain h = studio.world.herbBrain.copy();
+        EcoBrain p = studio.world.predBrain.copy();
+        EcoBrain referenceH = championHerb == null ? new EcoBrain() : championHerb.copy();
+        EcoBrain referenceP = championPred == null ? new EcoBrain() : championPred.copy();
+        boolean hasChampion = championHerb != null;
+        compare.setEnabled(false);
+        cancel.setEnabled(true);
+        promote.setEnabled(false);
+        deploy.setEnabled(false);
+        progress.setValue(0);
+        status.setText("方策を比較中");
+        worker = new SwingWorker<Comparison, Integer>() {
+            protected Comparison doInBackground() {
+                Comparison result = new Comparison(h, p, first, count);
+                for (int i = 0; i < count; i++) {
+                    if (isCancelled()) return null;
+                    long s = first + i;
+                    EcoBrainConsole.Score candidate = EcoBrainConsole.episode(
+                            s, steps, h, p, false, true);
+                    if (candidate == null || isCancelled()) return null;
+                    EcoBrainConsole.Score reference = EcoBrainConsole.episode(
+                            s, steps, referenceH, referenceP, false, hasChampion);
+                    if (reference == null || isCancelled()) return null;
+                    result.candidate[i] = candidate.total;
+                    result.reference[i] = reference.total;
+                    publish((i + 1) * 100 / count);
+                }
+                return result;
+            }
+
+            protected void process(List<Integer> values) {
+                if (!values.isEmpty()) progress.setValue(values.get(values.size() - 1));
+            }
+
+            protected void done() {
+                if (closed) return;
+                try {
+                    if (isCancelled()) {
+                        status.setText("比較を中止しました");
+                    } else {
+                        Comparison result = get();
+                        if (result != null) {
+                            last = result;
+                            candidateHerb = result.herb;
+                            candidatePred = result.pred;
+                            log(String.format(Locale.ROOT, "候補 %.2f  基準 %.2f  差 %+.2f",
+                                    result.average(result.candidate), result.average(result.reference),
+                                    result.difference()));
+                            for (int i = 0; i < result.candidate.length; i++) {
+                                log(String.format(Locale.ROOT, "  Seed %d  %.2f / %.2f",
+                                        result.firstSeed + i, result.candidate[i], result.reference[i]));
+                            }
+                            promote.setEnabled(result.difference() > 0);
+                            progress.setValue(100);
+                        }
+                    }
+                } catch (Exception ex) {
+                    log("比較に失敗: " + ex.getMessage());
+                } finally {
+                    worker = null;
+                    compare.setEnabled(true);
+                    cancel.setEnabled(false);
+                    deploy.setEnabled(championHerb != null);
+                }
+            }
+        };
+        worker.execute();
+    }
+
+    Path championPath() {
+        return studio.checkpointPath().resolveSibling("eco-champion.qbrain");
+    }
+
+    void loadChampion() {
+        Path path = championPath();
+        if (!Files.isRegularFile(path)) return;
+        try (DataInputStream in = new DataInputStream(new BufferedInputStream(
+                Files.newInputStream(path)))) {
+            if (in.readInt() != EcoBrainConsole.MAGIC || in.readInt() != EcoBrainConsole.VERSION
+                    || in.readInt() != EcoBrain.STATES || in.readInt() != EcoBrain.ACTIONS) {
+                throw new IOException("形式が一致しません");
+            }
+            EcoBrain h = EcoBrain.read(in);
+            EcoBrain p = EcoBrain.read(in);
+            championHerb = h;
+            championPred = p;
+            championInfo.setText("保存済みの基準方策を使用");
+            deploy.setEnabled(true);
+        } catch (IOException ex) {
+            championInfo.setText("基準方策を読み込めませんでした");
+        }
+    }
+
+    void promoteCandidate() {
+        if (last == null || candidateHerb == null || worker != null) return;
+        if (last.difference() <= 0) return;
+        Path path = championPath();
+        Path temporary = null;
+        try {
+            temporary = Files.createTempFile(path.getParent(), "eco-champion-", ".tmp");
+            try (DataOutputStream out = new DataOutputStream(new BufferedOutputStream(
+                    Files.newOutputStream(temporary)))) {
+                out.writeInt(EcoBrainConsole.MAGIC);
+                out.writeInt(EcoBrainConsole.VERSION);
+                out.writeInt(EcoBrain.STATES);
+                out.writeInt(EcoBrain.ACTIONS);
+                candidateHerb.write(out);
+                candidatePred.write(out);
+            }
+            try {
+                Files.move(temporary, path, StandardCopyOption.ATOMIC_MOVE,
+                        StandardCopyOption.REPLACE_EXISTING);
+            } catch (AtomicMoveNotSupportedException ex) {
+                Files.move(temporary, path, StandardCopyOption.REPLACE_EXISTING);
+            }
+            championHerb = candidateHerb.copy();
+            championPred = candidatePred.copy();
+            championScore = last.average(last.candidate);
+            championInfo.setText(String.format(Locale.ROOT, "基準を保存しました  %.2f", championScore));
+            deploy.setEnabled(true);
+            promote.setEnabled(false);
+            log("比較した候補を基準方策として保存しました");
+        } catch (IOException ex) {
+            JOptionPane.showMessageDialog(this, ex.getMessage(), "保存エラー", JOptionPane.ERROR_MESSAGE);
+        } finally {
+            if (temporary != null) {
+                try { Files.deleteIfExists(temporary); } catch (IOException ignored) { }
+            }
+        }
+    }
+
+    void deployChampion() {
+        if (championHerb == null || worker != null) return;
+        int answer = JOptionPane.showConfirmDialog(this, "基準方策を現在の個体群に適用しますか？",
+                "方策の適用", JOptionPane.YES_NO_OPTION);
+        if (answer != JOptionPane.YES_OPTION) return;
+        studio.world.herbBrain = championHerb.copy();
+        studio.world.predBrain = championPred.copy();
+        studio.world.learningEnabled = true;
+        studio.world.clearLearningMemory();
+        studio.saveCheckpoint(true);
+        studio.event("基準方策を適用しました");
+        log("基準方策を現在の個体群に適用しました");
+    }
+
+    void exportHistory() {
+        if (studio.generationLog.entries.isEmpty()) {
+            JOptionPane.showMessageDialog(this, "完了した世代の記録がありません");
+            return;
+        }
+        JFileChooser chooser = new JFileChooser();
+        chooser.setFileFilter(new FileNameExtensionFilter("CSV", "csv"));
+        if (chooser.showSaveDialog(this) != JFileChooser.APPROVE_OPTION) return;
+        Path path = chooser.getSelectedFile().toPath();
+        if (!path.toString().toLowerCase(Locale.ROOT).endsWith(".csv")) {
+            path = Paths.get(path + ".csv");
+        }
+        if (Files.exists(path) && JOptionPane.showConfirmDialog(this, "上書きしますか？",
+                "CSV出力", JOptionPane.YES_NO_OPTION) != JOptionPane.YES_OPTION) return;
+        try (BufferedWriter out = Files.newBufferedWriter(path, StandardCharsets.UTF_8)) {
+            out.write("generation,ticks,herb,pred,food,herb_energy,pred_energy,updates");
+            out.newLine();
+            for (EcoGenerationLog.Entry e : studio.generationLog.entries) {
+                out.write(String.format(Locale.ROOT, "%d,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%d",
+                        e.generation, e.ticks, e.herb, e.pred, e.food,
+                        e.herbEnergy, e.predEnergy, e.updates));
+                out.newLine();
+            }
+            log("世代記録をCSVに保存しました");
+        } catch (IOException ex) {
+            JOptionPane.showMessageDialog(this, ex.getMessage(), "保存エラー", JOptionPane.ERROR_MESSAGE);
+        }
+    }
+
+    class HistoryPlot extends JPanel {
+        int hovered = -1;
+        int left = 60;
+        int right = 24;
+
+        HistoryPlot() {
+            setBackground(EcoStudio.BACK);
+            setPreferredSize(new Dimension(720, 420));
+            addMouseMotionListener(new MouseMotionAdapter() {
+                public void mouseMoved(MouseEvent e) {
+                    int size = studio.generationLog.entries.size();
+                    int width = Math.max(1, getWidth() - left - right);
+                    int index = (int) Math.round((e.getX() - left) * (size - 1.0) / width);
+                    hovered = size == 0 ? -1 : Math.max(0, Math.min(size - 1, index));
+                    repaint();
+                }
+            });
+            addMouseListener(new MouseAdapter() {
+                public void mouseExited(MouseEvent e) {
+                    hovered = -1;
+                    repaint();
+                }
+            });
+        }
+
+        double value(EcoGenerationLog.Entry e, int series) {
+            switch (metric.getSelectedIndex()) {
+                case 1: return series == 0 ? e.herbEnergy : e.predEnergy;
+                case 2: return e.updates;
+                case 3: return e.food;
+                default: return series == 0 ? e.herb : e.pred;
+            }
+        }
+
+        int seriesCount() {
+            return metric.getSelectedIndex() >= 2 ? 1 : 2;
+        }
+
+        protected void paintComponent(Graphics graphics) {
+            super.paintComponent(graphics);
+            Graphics2D g = (Graphics2D) graphics.create();
+            g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+            ArrayList<EcoGenerationLog.Entry> entries = new ArrayList<>(studio.generationLog.entries);
+            g.setColor(EcoStudio.TEXT);
+            g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 17));
+            g.drawString(metric.getSelectedItem().toString(), 18, 26);
+            if (entries.isEmpty()) {
+                g.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, 15));
+                g.setColor(EcoStudio.MUTED);
+                g.drawString("世代が完了すると記録が表示されます", 20, 60);
+                g.dispose();
+                return;
+            }
+            int top = 48;
+            int width = Math.max(1, getWidth() - left - right);
+            int height = Math.max(1, getHeight() - top - 55);
+            double max = 1;
+            for (EcoGenerationLog.Entry e : entries) {
+                for (int s = 0; s < seriesCount(); s++) max = Math.max(max, value(e, s));
+            }
+            max = Math.ceil(max * 1.1);
+            g.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 11));
+            for (int i = 0; i <= 5; i++) {
+                int y = top + height - height * i / 5;
+                g.setColor(new Color(50, 62, 78));
+                g.drawLine(left, y, left + width, y);
+                g.setColor(EcoStudio.MUTED);
+                g.drawString(String.format(Locale.ROOT, "%.0f", max * i / 5), 4, y + 4);
+            }
+            for (int s = 0; s < seriesCount(); s++) {
+                Color color = s == 0 ? EcoStudio.GREEN : EcoStudio.RED;
+                g.setColor(color);
+                g.setStroke(new BasicStroke(2));
+                Path2D path = new Path2D.Double();
+                for (int i = 0; i < entries.size(); i++) {
+                    double x = left + width * i / (double) Math.max(1, entries.size() - 1);
+                    double y = top + height - height * value(entries.get(i), s) / max;
+                    if (i == 0) path.moveTo(x, y);
+                    else path.lineTo(x, y);
+                    if (entries.size() < 80) g.fill(new Ellipse2D.Double(x - 2, y - 2, 4, 4));
+                }
+                g.draw(path);
+            }
+            g.setColor(EcoStudio.MUTED);
+            g.drawString("世代 " + entries.get(0).generation, left, top + height + 18);
+            g.drawString(Integer.toString(entries.get(entries.size() - 1).generation),
+                    left + width - 24, top + height + 18);
+            if (hovered >= 0 && hovered < entries.size()) {
+                EcoGenerationLog.Entry entry = entries.get(hovered);
+                int x = left + width * hovered / Math.max(1, entries.size() - 1);
+                g.setColor(EcoStudio.BLUE);
+                g.drawLine(x, top, x, top + height);
+                String text = "世代 " + entry.generation + "  "
+                        + String.format(Locale.ROOT, "%.1f", value(entry, 0));
+                if (seriesCount() == 2) {
+                    text += " / " + String.format(Locale.ROOT, "%.1f", value(entry, 1));
+                }
+                g.setColor(EcoStudio.PANEL);
+                int boxWidth = g.getFontMetrics().stringWidth(text) + 16;
+                int boxX = Math.max(0, Math.min(x + 8, getWidth() - boxWidth));
+                g.fillRoundRect(boxX, top + 4, boxWidth, 23, 6, 6);
+                g.setColor(EcoStudio.TEXT);
+                g.drawString(text, boxX + 8, top + 19);
+            }
+            g.dispose();
         }
     }
 }
